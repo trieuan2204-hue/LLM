@@ -356,7 +356,7 @@ class ServerProcess:
         if parse_body:
             try:
                 result.body = response.json()
-            except JSONDecodeError:
+            except (JSONDecodeError, ValueError):
                 result.body = response.text
         else:
             result.body = None
