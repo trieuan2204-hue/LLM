@@ -1100,18 +1100,7 @@ private:
                 }
                 cparams_dft.n_rs_seq = 0;
 
-                std::vector<ggml_backend_dev_t> devs;
-                uint32_t hp_ngl = 0;
-                uint32_t hp_nct = 0;
-                uint32_t hp_nex = 0;
                 try {
-                    auto dmd = common_get_device_memory_data(
-                        params_dft.model.path.c_str(), &mparams_dft, &cparams_dft,
-                        devs, hp_ngl, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
-
-                    GGML_ASSERT(!params_base.fit_params_target.empty());
-                    size_t total = 0;
-
                     std::vector<ggml_backend_dev_t> tgt_devices = params.devices;
 
                     if (tgt_devices.empty()) {
@@ -1120,21 +1109,27 @@ private:
                         }
                     }
 
-                    for (size_t j = 0; j < devs.size(); ++j) {
-                        const size_t bytes = (measure_model_bytes ? dmd[j].model : 0) + dmd[j].context + dmd[j].compute;
-                        total += bytes;
-                        for (size_t i = 0; i < tgt_devices.size(); i++) {
-                            if (tgt_devices[i] == devs[j]) {
-                                SRV_DBG("[spec] adding %.2f MiB to fit_params_target for device %s\n",
-                                        bytes / (1024.0 * 1024.0), ggml_backend_dev_name(devs[j]));
-                                params_base.fit_params_target[i] += bytes;
-                                break;
-                            }
-                        }
+                    // calculate spec footprint as a fixed portion and a ctx-dependent portion
+                    auto dm_ovh = common_get_device_memory_overhead(
+                        params_dft.model.path.c_str(), &mparams_dft, &cparams_dft,
+                        tgt_devices, params_base.fit_params_min_ctx, measure_model_bytes);
+
+                    GGML_ASSERT(!params_base.fit_params_target.empty());
+                    GGML_ASSERT(!params_base.fit_params_overhead_per_ctx.empty());
+                    size_t total_fixed = 0;
+
+                    for (size_t i = 0; i < tgt_devices.size(); i++) {
+                        SRV_DBG("[spec] adding %.2f MiB (fixed) + %.2f MiB/ctx to fit_params for device %s\n",
+                                dm_ovh[i].fixed   / (1024.0 * 1024.0),
+                                dm_ovh[i].per_ctx / (1024.0 * 1024.0),
+                                ggml_backend_dev_name(tgt_devices[i]));
+                        params_base.fit_params_target[i]           += dm_ovh[i].fixed;
+                        params_base.fit_params_overhead_per_ctx[i] += dm_ovh[i].per_ctx;
+                        total_fixed += dm_ovh[i].fixed;
                     }
-                    SRV_TRC("[spec] estimated memory usage of %s is %.2f MiB\n",
+                    SRV_TRC("[spec] estimated fixed memory usage of %s is %.2f MiB\n",
                             has_draft ? "draft model" : "MTP context",
-                            total / (1024.0 * 1024.0));
+                            total_fixed / (1024.0 * 1024.0));
                 } catch (const std::exception & e) {
                     SRV_WRN("[spec] failed to measure %s memory: %s\n",
                             has_draft ? "draft model" : "MTP context", e.what());
