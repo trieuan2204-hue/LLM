@@ -20,11 +20,12 @@ common_params_fit_status common_fit_params(
                          const char * path_model,
                  llama_model_params * mparams,
                llama_context_params * cparams,
-                              float * tensor_split,          // writable buffer for tensor split, needs at least llama_max_devices elements
-   llama_model_tensor_buft_override * tensor_buft_overrides, // writable buffer for overrides, needs at least llama_max_tensor_buft_overrides elements
-                             size_t * margins,               // margins of memory to leave per device in bytes
-                           uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
-                     ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
+                              float * tensor_split,                // writable buffer for tensor split, needs at least llama_max_devices elements
+   llama_model_tensor_buft_override * tensor_buft_overrides,       // writable buffer for overrides, needs at least llama_max_tensor_buft_overrides elements
+                             size_t * margins,                     // margins of memory to leave per device in bytes
+                           uint32_t   n_ctx_min,                   // minimum context size to set when trying to reduce memory use
+                     ggml_log_level   log_level,                   // minimum log level to print during fitting, lower levels go to debug log
+                             size_t * overhead_per_ctx = nullptr); // optional per-device bytes-per-ctx overhead
 
 // print estimated memory to stdout
 void common_fit_print(
@@ -54,3 +55,20 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
                      ggml_log_level   log_level);
+
+struct common_device_memory_overhead {
+    size_t fixed;      // per-device fixed bytes
+    size_t per_ctx;    // per-device bytes-per-ctx
+};
+
+using common_device_memory_overhead_vec = std::vector<common_device_memory_overhead>;
+
+// Measure a context at n_ctx_min and n_ctx_train, returning per-device
+// overhead as fixed and per-ctx components
+common_device_memory_overhead_vec common_get_device_memory_overhead(
+                         const char * path_model,
+           const llama_model_params * mparams,
+         const llama_context_params * cparams,
+    const std::vector<ggml_backend_dev_t> & tgt_devices,
+                           uint32_t   n_ctx_min,
+                               bool   include_model);

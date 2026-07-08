@@ -173,10 +173,81 @@ common_device_memory_data_vec common_get_device_memory_data(
     return ret;
 }
 
+common_device_memory_overhead_vec common_get_device_memory_overhead(
+        const char * path_model,
+        const llama_model_params * mparams,
+        const llama_context_params * cparams,
+        const std::vector<ggml_backend_dev_t> & tgt_devices,
+        uint32_t n_ctx_min,
+        bool include_model) {
+    // for each device, we track overhead bytes at min and max ctx
+    std::vector<size_t> bytes_max;
+    std::vector<size_t> bytes_min;
+    bytes_max.assign(tgt_devices.size(), 0);
+    bytes_min.assign(tgt_devices.size(), 0);
+
+    std::vector<ggml_backend_dev_t> devs;
+    uint32_t hp_ngl = 0;
+    uint32_t hp_nct = 0;
+    uint32_t hp_nex = 0;
+
+    llama_context_params cparams_copy = *cparams;
+
+    // per-device memory breakdown at ctx high point (0 == n_ctx_train)
+    cparams_copy.n_ctx = 0;
+    auto dmds_max = common_get_device_memory_data(
+            path_model, mparams, &cparams_copy,
+            devs, hp_ngl, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
+
+    devs.clear(); // reset to be safe, but this should be identical for the same model
+
+    // per-device memory breakdown at ctx low point
+    cparams_copy.n_ctx = n_ctx_min;
+    auto dmds_min = common_get_device_memory_data(
+            path_model, mparams, &cparams_copy,
+            devs, hp_ngl, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
+    
+    // for each device, compute total footprint at min/max ctx
+    for (size_t i = 0; i < devs.size(); i++) {
+        const size_t mem_max = (include_model ? dmds_max[i].model : 0) + dmds_max[i].compute + dmds_max[i].context;
+        const size_t mem_min = (include_model ? dmds_min[i].model : 0) + dmds_min[i].compute + dmds_min[i].context;
+
+        for (size_t j = 0; j < tgt_devices.size(); j++) {
+            // devices should be in identical order for min/max
+            if (tgt_devices[j] == devs[i]) {
+                bytes_max[j] += mem_max;
+                bytes_min[j] += mem_min;
+                break;
+            }
+        }
+    }
+
+    // compute fixed and per_ctx overhead for each target device
+    common_device_memory_overhead_vec ret(tgt_devices.size());
+    for (size_t i = 0; i < tgt_devices.size(); i++) {
+        size_t per_ctx = 0;
+        if (hp_nct > n_ctx_min && bytes_max[i] > bytes_min[i]) {
+            per_ctx = (bytes_max[i] - bytes_min[i]) / (hp_nct - n_ctx_min);
+        }
+
+        ret[i].fixed = bytes_max[i] - per_ctx * hp_nct;
+        ret[i].per_ctx = per_ctx;
+
+        LOG_TRC("%s: %s: fixed = %.2f MiB, per_ctx = %.2f MiB/ctx (n_ctx_train = %u)\n",
+            __func__, ggml_backend_dev_name(tgt_devices[i]),
+            ret[i].fixed   / (1024.0 * 1024.0),
+            ret[i].per_ctx / (1024.0 * 1024.0),
+            hp_nct);
+    }
+
+    return ret;
+}
+
 static void common_params_fit_impl(
         const char * path_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
-        size_t * margins_s, uint32_t n_ctx_min, enum ggml_log_level log_level) {
+        size_t * margins_s, uint32_t n_ctx_min, enum ggml_log_level log_level,
+        const size_t * overhead_per_ctx_s) {
     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
     }
@@ -205,6 +276,16 @@ static void common_params_fit_impl(
         }
     }
 
+    std::vector<int64_t> overhead_per_ctx;
+    overhead_per_ctx.reserve(nd);
+    if (nd == 0) {
+        overhead_per_ctx.push_back(overhead_per_ctx_s ? overhead_per_ctx_s[0] : 0);
+    } else {
+        for (size_t id = 0; id < nd; id++) {
+            overhead_per_ctx.push_back(overhead_per_ctx_s ? overhead_per_ctx_s[id] : 0);
+        }
+    }
+
     std::vector<std::string> dev_names;
     {
         dev_names.reserve(nd);
@@ -229,8 +310,11 @@ static void common_params_fit_impl(
     std::vector<int64_t> projected_free_per_device;
     projected_free_per_device.reserve(nd);
 
+    // n_ctx used by initial measurement
+    const uint32_t n_ctx_initial = cparams->n_ctx == 0 ? hp_nct : cparams->n_ctx;
+
     if (nd == 0) {
-        sum_projected_used = dmds_full.back().mb.total();
+        sum_projected_used = dmds_full.back().mb.total() + overhead_per_ctx.back() * n_ctx_initial;
         sum_free           = dmds_full.back().total;
         sum_projected_free = sum_free - sum_projected_used;
         LOG_TRC("%s: projected to use %" PRId64 " MiB of host memory vs. %" PRId64 " MiB of total host memory\n",
@@ -247,7 +331,7 @@ static void common_params_fit_impl(
         for (size_t id = 0; id < nd; id++) {
             const llama_device_memory_data & dmd = dmds_full[id];
 
-            const int64_t projected_used = dmd.mb.total();
+            const int64_t projected_used = dmd.mb.total() + overhead_per_ctx[id] * n_ctx_initial;
             const int64_t projected_free = dmd.free - projected_used;
             projected_free_per_device.push_back(projected_free);
 
@@ -329,10 +413,12 @@ static void common_params_fit_impl(
                     cparams->n_ctx = n_ctx_min;
                     const dmds_t dmds_min_ctx = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
                     if (nd == 0) {
-                        sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total();
+                        sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total() 
+                            + overhead_per_ctx.back() * n_ctx_min;
                     } else {
                         for (size_t id = 0; id < nd; id++) {
-                            sum_projected_used_min_ctx += dmds_min_ctx[id].mb.total();
+                            sum_projected_used_min_ctx += dmds_min_ctx[id].mb.total()
+                                + overhead_per_ctx[id] * n_ctx_min;
                         }
                     }
                     if (sum_used_target > sum_projected_used_min_ctx) {
@@ -557,7 +643,7 @@ static void common_params_fit_impl(
     std::vector<int64_t> targets; // maximum acceptable memory use per device
     targets.reserve(nd);
     for (size_t id = 0; id < nd; id++) {
-        targets.push_back(dmds_full[id].free - margins[id]);
+        targets.push_back(dmds_full[id].free - margins[id] - overhead_per_ctx[id] * cparams->n_ctx);
         LOG_TRC("%s: id=%zu, target=%" PRId64 " MiB\n", __func__, id, targets[id]/MiB);
     }
 
@@ -794,11 +880,12 @@ enum common_params_fit_status common_fit_params(
         llama_model_tensor_buft_override * tensor_buft_overrides,
         size_t * margins,
         uint32_t n_ctx_min,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        size_t * overhead_per_ctx) {
     const int64_t t0_us = llama_time_us();
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, log_level);
+        common_params_fit_impl(path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, log_level, overhead_per_ctx);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_exception & e) {
         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
