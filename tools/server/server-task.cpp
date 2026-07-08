@@ -1804,7 +1804,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         states.erase(it_best);
     }
 
-    return true;
+    return it_best != states.end();
 }
 
 void server_prompt_cache::update() {
