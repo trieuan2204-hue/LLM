@@ -235,6 +235,7 @@ struct sycl_device_info {
     size_t  vmm_granularity;    // granularity of virtual memory
     size_t  total_vram;
     sycl_hw_info hw_info;
+    int fattn_vec_nthreads; // flash-attention vec kernel work-group size; 256 for Xe2 (Battlemage/Lunar Lake), 128 otherwise
     optimize_feature opt_feature;
     bool    usm_system_support; // support for USM system allocations
 };
