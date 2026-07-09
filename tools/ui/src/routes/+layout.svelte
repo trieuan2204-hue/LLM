@@ -276,6 +276,7 @@
 			}
 		);
 	});
+
 </script>
 
 <svelte:head>
